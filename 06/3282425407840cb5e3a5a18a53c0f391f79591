@@ -1,0 +1,88 @@
+src/opencode/server.ts
+  s_0fcbb64727a178::t_b44c73c3c7e11c 1,3,18-19,40-41,83-91,94,105-119,158-159
+  s_0fcbb64727a178::t_c848af80d9c035 2,4-17,20-39,42-82,92,95-104,120-157,160-164
+  s_0fcbb64727a178::t_4e35d87c5c2e14 93
+src/commands/install.ts
+  s_0fcbb64727a178::t_eddb8fcd2218aa 7-23,26
+  s_0fcbb64727a178::t_16611d15a3b792 51-80
+  s_0fcbb64727a178::t_fbd8f977c162b1 260-261,269-274,286,289,306-310,335-343,355-360,362-370,382,410,413,428-434
+README.md
+  s_0fcbb64727a178::t_e3a681148bddbb 114,119
+  s_0fcbb64727a178::t_ceb19bd25d54bb 29
+  s_0fcbb64727a178::t_48c88d23ea26d3 92-93
+  s_0fcbb64727a178::t_fafc8da07cecc3 134-137
+  s_0fcbb64727a178::t_2c47892f8fc71c 176-183
+  s_0fcbb64727a178::t_6d78cd8f64c6bb 18-19
+  s_0fcbb64727a178::t_deb9914b57d23b 216
+src/website/llms.txt
+  s_0fcbb64727a178::t_29b600078b64ac 41-44
+  s_0fcbb64727a178::t_c9c4ece0af3e23 3
+  s_0fcbb64727a178::t_777929e9e1c231 24
+docs/how-it-works.md
+  s_0fcbb64727a178::t_0359e0c0d199d1 133
+  s_0fcbb64727a178::t_c1686c63d574d9 91-96
+src/opencode/tui.ts
+  s_0fcbb64727a178::t_0a66e76db2ac99 8-9
+  s_0fcbb64727a178::t_2a2c63743eb73d 155
+  s_0fcbb64727a178::t_dd34d9d312fe6f 240
+  s_0fcbb64727a178::t_e8cfa8fd5ab92c 288-289,297-298
+  s_0fcbb64727a178::t_45fe248bab34f5 295
+  s_0fcbb64727a178::t_70ba45a0d63218 340-341,345,365-367
+  s_0fcbb64727a178::t_879530a8cdb0e5 1-7,10-154,156-239,241-287,290-294,296,299-339,342-344,346-364,368-412
+src/herdr/plugin.ts
+  s_0fcbb64727a178::t_266758422602e9 13
+src/lib/paths.ts
+  s_0fcbb64727a178::t_8f34f7bd48576f 17-19
+  s_0fcbb64727a178::t_97ea7011625b42 106-110
+src/lib/spool.ts
+  s_0fcbb64727a178::t_aa90c639d1170a 262-263
+src/lib/caller.ts
+  s_0fcbb64727a178::t_460b977702ee28 67-68
+  s_0fcbb64727a178::t_a4a0d45dc18bbe 8
+  s_0fcbb64727a178::t_5ec4673054c992 33-40,43,56,59-66,72,75-80
+herdr-plugin.toml
+  s_0fcbb64727a178::t_5625186ab49a38 7
+src/lib/processes.ts
+  s_0fcbb64727a178::t_c285afb31d4a14 156
+src/__tests__/opencode.test.ts
+  s_0fcbb64727a178::t_c059adf0b8c4b4 174,188,204
+  s_0fcbb64727a178::t_3ef0deaa08f45b 68,75,81-83,86
+  s_0fcbb64727a178::t_3ddc5162d164c4 230,248,277,284-285,287-288,291,294
+  s_0fcbb64727a178::t_18ef8f237a7b25 1-67,69-74,76-80,84-85,87-105,108-110,112-119,127-173,175-187,189-203,205-213,223,227-229,231-247,249-276,278-283,286,289-290,292-293,295-297,299-303,306
+  s_0fcbb64727a178::t_668ab301501933 106-107,111,120-126
+  s_0fcbb64727a178::t_184264f7ac7852 298
+  s_0fcbb64727a178::t_754ea2d4dc3ce2 214-222,224-226
+  s_0fcbb64727a178::t_366ce665b7d74a 304-305
+src/lib/bridge.ts
+  s_0fcbb64727a178::t_bc99b282ab7584 54-55
+  s_0fcbb64727a178::t_22463da5ce19e9 181,196
+src/lib/harness.ts
+  s_0fcbb64727a178::t_b6ecf4892d367e 17
+AGENTS.md
+  s_0fcbb64727a178::t_c8244b2c17e971 22
+  s_0fcbb64727a178::t_f99e002ccb8a7d 5-6
+src/omp/extension.ts
+  s_0fcbb64727a178::t_407e4ba456dffd 825-826,866-876
+  s_0fcbb64727a178::t_8a51d041b3b3e4 418
+  s_0fcbb64727a178::t_c11e28fd25ca1c 243-244
+src/opencode/channel.ts
+  s_0fcbb64727a178::t_38bd18b2c23d67 135
+  s_0fcbb64727a178::t_8c3bd980216b73 1-89,99-134,136-138
+  s_0fcbb64727a178::t_6558f1314acf1f 90-98
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "063282425407840cb5e3a5a18a53c0f391f79591",
+  "prompts": {},
+  "sessions": {
+    "s_0fcbb64727a178": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d5068c291ffe6uV2ekopZhafyT",
+        "model": "gemini-4-argon"
+      },
+      "human_author": "Jacob Trock <jgh@geocrypt.me>"
+    }
+  }
+}
