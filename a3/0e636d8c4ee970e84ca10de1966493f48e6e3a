@@ -1,0 +1,57 @@
+src/lib/registry.ts
+  s_0fcbb64727a178::t_25ff20aaa057d0 297
+  s_0fcbb64727a178::t_00ff2e9a6b0ad1 294-296
+  s_0fcbb64727a178::t_a47e9cebbff23c 298-300
+docs/skills/omw/SKILL.md
+  s_0fcbb64727a178::t_3c75fff7264806 28-30,32
+src/__tests__/contract.test.ts
+  s_0fcbb64727a178::t_6f66a49136ec2f 43
+src/__tests__/opencode.test.ts
+  s_0fcbb64727a178::t_0868c176f8d992 4,6-7,11,13-23,187-190,313-318,320-321,323-328,336,440,444-469,485,505-678
+src/__tests__/processes.test.ts
+  s_0fcbb64727a178::t_fe9c38fdc6c34c 2,82-94
+src/commands/agents.ts
+  s_0fcbb64727a178::t_6d4fb4494ac62a 8,17,34,43,46-48,62-63,65-69,75-76,127-128
+src/commands/inbox.ts
+  s_0fcbb64727a178::t_1dfb29971b373c 44-45,54,57-60,69-75
+src/commands/index.ts
+  s_0fcbb64727a178::t_45d9595f21bcf2 15,18-36
+src/commands/install.ts
+  s_0fcbb64727a178::t_db8f3ecb4b5bba 91
+src/commands/msg.ts
+  s_0fcbb64727a178::t_b80633b1089827 8,10-11,14,30,46,51,53-68,104,124
+src/commands/status.ts
+  s_0fcbb64727a178::t_4903acd6c82cdd 1-167
+src/lib/board.ts
+  s_0fcbb64727a178::t_6e56a380a6eb44 1-181
+src/lib/bridge.ts
+  s_0fcbb64727a178::t_8265a89a6eb022 64-73,78,173,220-223,227,231,249-251,256-259,275-281
+src/lib/processes.ts
+  s_0fcbb64727a178::t_dfc70c1b061f3a 34-78,80-81,84-86,116,119,152-154
+src/lib/spool.ts
+  s_0fcbb64727a178::t_7794408f36f773 52-55,60-61,66-83,153-158,160-169,171-172,175-181,183-193,207-209,212-223
+src/omp/extension.ts
+  s_0fcbb64727a178::t_197f3ffc1ef115 30,125-137,279-286,289,292-293,317,380-382,384-388,393-411,415,421,431,583-589,593-596,600,603,605-613,615,619,621-629,649,666-683,724,781-782,787,890-891
+src/opencode/channel.ts
+  s_0fcbb64727a178::t_6add72e7c244f1 1,6-7,30,36,38,43-44,64-69,77-80,82,84-133
+src/opencode/server.ts
+  s_0fcbb64727a178::t_b407221c5bd461 4-5,11,20-22,25-26,30,34-40,55-59,82-91,105,107,109-111,119-124,126,135,137-142,144-147,149-154,158-202,205-207,218,241,244-249,251,256-257
+src/opencode/tui.ts
+  s_0fcbb64727a178::t_681ff6ec0c96d8 4,7-8,14,18,26-29,142-143,240,248,250,315-317,319-324,330-332,359,365-367,387,393,396-398,400,406,410-412,415-442,446,449-450,453,463-468,470-471,473,485-486,488,510-511,537,541-549,554-555,557-561
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a30e636d8c4ee970e84ca10de1966493f48e6e3a",
+  "prompts": {},
+  "sessions": {
+    "s_0fcbb64727a178": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d5068c291ffe6uV2ekopZhafyT",
+        "model": "gemini-4-argon"
+      },
+      "human_author": "Jacob Trock <jgh@geocrypt.me>"
+    }
+  }
+}
