@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Submit } from '../lib/bridge.ts';
 import { NAME, PRODUCT } from '../lib/name.ts';
 import { stateDir } from '../lib/paths.ts';
-import { agentKey, presenceOf, readJson, writeJsonAtomic } from '../lib/spool.ts';
+import { readRegistry } from '../lib/registry.ts';
+import { agentKey, alive, presenceOf, readJson, writeJsonAtomic } from '../lib/spool.ts';
 
 /**
  * What the OpenCode server and TUI plugin parts share: the RPC contract between them, and the files under
@@ -26,19 +27,21 @@ export const CHANNEL = {
 
 export type RpcRequest =
   | { action: 'open'; sessionID: string }
-  | { action: 'instruct'; sessionID: string; agentId: string; panePid: number; instructions: string }
+  | { action: 'instruct'; sessionID: string; agentId: string; panePid: number; instructions: string; mark?: string }
   | { action: 'close'; sessionID: string; panePid: number }
   | { action: 'submit'; sessionID: string; text: string; how: Submit }
   | { action: 'abort'; sessionID: string }
   | { action: 'compact'; sessionID: string; instructions?: string };
 
-export type RpcResponse = { serverPid: number; working: boolean } | { ok: true };
+export type RpcResponse = { serverPid: number; working: boolean; title?: string } | { ok: true };
 
-/** Which herdr pane's OpenCode agent currently holds `sessionID`, and the instructions it was given. */
+/** Which herdr pane's OpenCode agent currently holds `sessionID`, its persisted envelope mark, and its instructions. */
 export interface SessionRecord {
   agentId: string;
   panePid: number;
   instructions: string;
+  mark?: string;
+  parentSessionID?: string;
 }
 
 export function opencodeStateDir(state = stateDir()): string {
@@ -58,6 +61,12 @@ export function writeSessionRecord(sessionID: string, record: SessionRecord, sta
   writeJsonAtomic(sessionRecordPath(sessionID, state), record);
 }
 
+/** Reads `sessionID`'s previously saved mark, even after a pane restart, so prompt caches stay warm across reconnects. */
+export function readSavedSessionMark(sessionID: string, state = stateDir()): string | undefined {
+  const saved = readJson<SessionRecord>(sessionRecordPath(sessionID, state))?.mark;
+  return saved && /^[0-9a-hjkmnp-tv-z]{5,16}$/i.test(saved) ? saved : undefined;
+}
+
 /** Reads `sessionID`'s record, checking `presence.json` so a closed or reused pid no longer owns the session. */
 export function readSessionRecord(sessionID: string, state = stateDir(), root = join(state, 'inbox')): SessionRecord | null {
   const record = readJson<SessionRecord>(sessionRecordPath(sessionID, state));
@@ -65,9 +74,63 @@ export function readSessionRecord(sessionID: string, state = stateDir(), root = 
   return presenceOf(record.agentId, root)?.pid === record.panePid ? record : null;
 }
 
+/**
+ * Closes `sessionID` for `panePid`: keeps a tiny `{ mark }` tombstone when `mark` exists so reconnects keep the same
+ * prompt-cache mark, while immediately dropping ownership (`panePid: 0`) and sweeping child subagent records.
+ */
 export function removeSessionRecord(sessionID: string, panePid: number, state = stateDir()): void {
+  const dir = opencodeStateDir(state);
   const path = sessionRecordPath(sessionID, state);
-  if (readJson<SessionRecord>(path)?.panePid === panePid) rmSync(path, { force: true });
+  const existing = readJson<SessionRecord>(path);
+  if (existing?.panePid === panePid) {
+    if (existing.mark) writeJsonAtomic(path, { agentId: existing.agentId, panePid: 0, instructions: '', mark: existing.mark });
+    else rmSync(path, { force: true });
+  }
+  if (!existsSync(dir)) return;
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith('.json') || file.startsWith('.')) continue;
+    const childPath = join(dir, file);
+    if (childPath === path) continue;
+    const child = readJson<SessionRecord>(childPath);
+    if (child && (child.parentSessionID === sessionID || !alive(child.panePid) && !child.mark)) {
+      rmSync(childPath, { force: true });
+    }
+  }
+}
+
+/** Sweeps dead child `.json` records and `.jsonl` mirrors no longer referenced by any entry in `agents.json`. */
+export function sweepOpencodeState(state = stateDir(), registry = join(state, 'agents.json')): { removedRecords: number; removedMirrors: number } {
+  const dir = opencodeStateDir(state);
+  if (!existsSync(dir)) return { removedRecords: 0, removedMirrors: 0 };
+  const referencedMirrors = new Set<string>();
+  try {
+    for (const entry of readRegistry(registry)) {
+      if (entry.conversation) referencedMirrors.add(entry.conversation);
+    }
+  } catch {
+    // Leave `.jsonl` mirrors alone if `agents.json` cannot be read.
+    referencedMirrors.add('*');
+  }
+  let removedRecords = 0;
+  let removedMirrors = 0;
+  for (const name of readdirSync(dir)) {
+    if (name.startsWith('.')) continue;
+    const full = join(dir, name);
+    if (name.endsWith('.json')) {
+      const record = readJson<SessionRecord>(full);
+      if (!record) continue;
+      const deadChild = Boolean(record.parentSessionID) && (record.panePid <= 0 || !alive(record.panePid));
+      const deadUnmarked = !record.mark && (record.panePid <= 0 || !alive(record.panePid));
+      if (deadChild || deadUnmarked) {
+        rmSync(full, { force: true });
+        removedRecords++;
+      }
+    } else if (name.endsWith('.jsonl') && !referencedMirrors.has('*') && !referencedMirrors.has(full)) {
+      rmSync(full, { force: true });
+      removedMirrors++;
+    }
+  }
+  return { removedRecords, removedMirrors };
 }
 
 /** Writes the session's newest assistant reply as one JSONL line, in the shape `lastWords` reads. */

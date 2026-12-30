@@ -41,6 +41,8 @@ export interface MessageJson {
   group: string | null;
   /** It wakes nobody (`msg --no-wake`). */
   notice: boolean;
+  topic?: string;
+  expiresAt?: string;
   at: string;
   state: 'waiting' | 'delivered';
   /** Null while it waits, and when its agent ended as it took it. */
@@ -49,10 +51,13 @@ export interface MessageJson {
 }
 
 function asJson({ message, waiting }: Logged, handles: Map<string, string>): MessageJson {
-  const { id, kind, fromId, to, fromGroup, at, text } = message;
+  const { id, kind, fromId, to, fromGroup, at, text, topic, expiresAt } = message;
   return {
     id, kind, from: (fromId && handles.get(fromId)) || message.from, fromId, to: handles.get(to) ?? to, toId: to, group: fromGroup,
-    notice: message.notice ?? false, at, state: waiting ? 'waiting' : 'delivered', delivered: (!waiting && message.delivered) || null, text,
+    notice: message.notice ?? false,
+    ...(topic ? { topic } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    at, state: waiting ? 'waiting' : 'delivered', delivered: (!waiting && message.delivered) || null, text,
   };
 }
 
@@ -61,7 +66,13 @@ function senderName(message: Message): string {
   return message.kind === 'automation' ? `${message.from} (automation)` : message.from;
 }
 
-const HOW: Record<DeliveryHow, string> = { woke: 'woke it', aside: 'mid-turn', plugin: 'taken by a plugin' };
+const HOW: Record<DeliveryHow, string> = {
+  woke: 'woke it',
+  aside: 'mid-turn',
+  plugin: 'taken by a plugin',
+  expired: 'expired (TTL)',
+  superseded: 'superseded',
+};
 
 /** How a message went in, or how long it has waited. */
 export function deliveryCell(logged: Logged, now: Date): string {

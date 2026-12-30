@@ -1,10 +1,11 @@
 import { randomInt } from 'node:crypto';
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { DEFAULT_GROUP, GROUP_NAME } from './groups.ts';
 import { shortId } from './ids.ts';
 import { NAME } from './name.ts';
-import { stateDir } from './paths.ts';
+import { homeDir, stateDir } from './paths.ts';
 import { alive, writeJsonAtomic } from './spool.ts';
 
 /**
@@ -128,6 +129,8 @@ export interface AgentEntry {
   session: string | null;
   /** The conversation it carries on: its harness's session file. One agent's: recording it for an agent takes it from any other. */
   conversation?: string;
+  /** Optional session title from the harness (such as OpenCode's session title), shown in `omw agents`. */
+  title?: string;
 }
 
 export function registryPath(): string {
@@ -286,16 +289,69 @@ export function claimAgent(start: Start, running: (id: string) => boolean, path 
   }, path);
 }
 
+const GENERIC_DIRS = new Set(['desktop', 'downloads', 'documents', 'tmp', 'temp', 'var', 'private', 'users', 'home']);
+
+function sanitizeSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  if (!cleaned) return 'agent';
+  return /^[a-z]/.test(cleaned) ? cleaned : `p-${cleaned}`.slice(0, 24);
+}
+
+/**
+ * Derives a human-readable slug and optional project group from `folder`. Walks up toward `home` looking for `.git` so
+ * subdirectories of a repository share the repository's slug; generic folders (`~`, `~/Desktop`) get no project group.
+ */
+export function projectSlugOf(folder: string, home = homeDir()): { slug: string; repoGroup: string | null } {
+  const resolved = resolve(folder);
+  const resolvedHome = resolve(home);
+  if (resolved === resolvedHome) return { slug: 'home', repoGroup: null };
+
+  let gitRoot: string | null = null;
+  for (let current = resolved; current && current !== resolvedHome && current !== dirname(current); current = dirname(current)) {
+    if (existsSync(join(current, '.git'))) {
+      gitRoot = current;
+      break;
+    }
+  }
+  const target = gitRoot ?? resolved;
+  const base = basename(target);
+  const slug = sanitizeSlug(base || 'home');
+  const generic = !gitRoot && (GENERIC_DIRS.has(base.toLowerCase()) || dirname(resolved) === resolvedHome && GENERIC_DIRS.has(slug));
+  const repoGroup = !generic && GROUP_NAME.test(slug) && slug !== DEFAULT_GROUP ? slug : null;
+  return { slug, repoGroup };
+}
+
+/** Picks `<slug>` (or `<role>-<slug>`), appending `-2`, `-3`, ... when an earlier agent already has that handle. */
+export function folderHandle(folder: string, role: string | null, taken: Iterable<string>, home = homeDir()): string {
+  const { slug } = projectSlugOf(folder, home);
+  const base = role ? `${sanitizeSlug(role)}-${slug}` : slug;
+  const used = new Set([...taken].map((name) => name.toLowerCase()));
+  if (!used.has(base.toLowerCase())) return base;
+  for (let n = 2; ; n++) {
+    const candidate = `${base}-${n}`;
+    if (!used.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
 function mint(entries: AgentEntry[], start: Start): AgentEntry {
   const given = start.mint?.() ?? {};
   const role = given.role || null;
   const taken = entries.flatMap(namesOf);
-  const handle = (given.names ? new HandlePool('', taken, given.names) : new HandlePool(prefixOf(role), taken)).next();
+  const opencodeDefault = start.harness === 'opencode' && !given.names;
+  const handle = opencodeDefault
+    ? folderHandle(start.folder, role, taken)
+    : (given.names ? new HandlePool('', taken, given.names) : new HandlePool(prefixOf(role), taken)).next();
+  const autoGroup = opencodeDefault && !given.groups?.length ? projectSlugOf(start.folder).repoGroup : null;
+  const groups = given.groups?.length ? [...new Set(given.groups)] : autoGroup ? [autoGroup, DEFAULT_GROUP] : [];
   const entry: AgentEntry = {
     id: `${NAME}_${shortId(AGENT_ID_LENGTH, (candidate) => entries.some((entry) => entry.id === `${NAME}_${candidate}`))}`,
     handle,
     role,
-    groups: given.groups ? [...new Set(given.groups)] : [],
+    groups,
     ...(given.icon ? { icon: given.icon } : {}),
     folder: start.folder,
     harness: start.harness,
@@ -317,6 +373,17 @@ export function setConversation(id: string, conversation: string, path = registr
   return editRegistry((entries) => {
     const entry = entries.find((candidate) => candidate.id === id);
     if (entry) takeConversation(entries, entry, conversation);
+  }, path);
+}
+
+/** Updates an agent's session title in the registry when it changed. */
+export function setTitle(id: string, title: string | undefined, path = registryPath()): Promise<void> {
+  const cleaned = title?.trim() || undefined;
+  return editRegistry((entries) => {
+    const entry = entries.find((candidate) => candidate.id === id);
+    if (!entry || entry.title === cleaned) return;
+    if (cleaned) entry.title = cleaned;
+    else delete entry.title;
   }, path);
 }
 

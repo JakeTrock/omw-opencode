@@ -49,16 +49,38 @@ export interface Message extends Sender {
   text: string;
   /** It wakes nobody (`msg --no-wake`): an idle agent gets it once something else starts a turn. */
   notice?: true;
+  /** Optional coalescing key (`msg --topic <key>`): a newer message on the same topic replaces an older waiting one. */
+  topic?: string;
+  /** Optional ISO expiry (`msg --ttl <duration>`): once past, it expires instead of entering a prompt. */
+  expiresAt?: string;
   /** What a plugin reads from it (`msg --data <json>`): the plugins of the recipient's folder see it first. */
   data?: unknown;
   /**
    * How it went in, set by the extension as it delivers: `woke` (an idle agent, as a new message), `aside` (a working
-   * agent, at its next step), `plugin` (offered to its plugins first, as it carries data).
+   * agent, at its next step), `plugin` (offered to its plugins first, as it carries data), `expired` (dropped past TTL),
+   * `superseded` (replaced by a newer message on the same topic).
    */
   delivered?: { at: string; how: DeliveryHow };
 }
 
-export type DeliveryHow = 'woke' | 'aside' | 'plugin';
+export type DeliveryHow = 'woke' | 'aside' | 'plugin' | 'expired' | 'superseded';
+
+/** Default TTL applied by `omw msg --no-wake` when `--ttl` is not specified (15 minutes). */
+export const DEFAULT_NOTICE_TTL_MS = 15 * 60_000;
+export const TOPIC_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/** Parses `<n>s|m|h|d` into milliseconds, `'none'` or `'0'` into `0` (no expiry), or `null` when malformed. */
+export function parseDurationMs(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'none' || trimmed === '0') return 0;
+  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(trimmed);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!(value > 0)) return null;
+  const unit = match[2]!;
+  const scale = unit === 'ms' ? 1 : unit === 's' ? 1_000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+  return Math.round(value * scale);
+}
 
 export interface Draft {
   text: string;
@@ -128,13 +150,47 @@ export function queueAutomation(to: string, routine: string, text: string, data?
   return queueMessage(to, sender, text, root, new Date(), data);
 }
 
+export interface QueueOptions {
+  topic?: string;
+  /** Positive milliseconds until expiry; 0 or undefined means no expiry. */
+  ttlMs?: number;
+}
+
 /** Queues a message for `to`. Its plugin, if any, must be a plugin's name: it goes in the envelope's tag. */
-export function queueMessage(to: string, from: Sender, text: string, root = inboxRoot(), now = new Date(), data?: unknown, notice = false): Message {
+export function queueMessage(
+  to: string,
+  from: Sender,
+  text: string,
+  root = inboxRoot(),
+  now = new Date(),
+  data?: unknown,
+  notice = false,
+  options?: QueueOptions,
+): Message {
   if (from.plugin !== undefined && !PLUGIN_NAME.test(from.plugin)) throw new Error(`Invalid plugin name "${from.plugin}": use lower case letters, digits and -.`);
+  const topic = options?.topic;
+  if (topic !== undefined && !TOPIC_NAME.test(topic)) throw new Error(`Invalid topic "${topic}": use letters, digits, ., _, : and -.`);
   const queue = join(spoolDir(to, root), 'queue');
   mkdirSync(queue, { recursive: true });
+  if (topic) {
+    for (const existing of messagesIn(queue)) {
+      if (existing.topic === topic) markDelivered(to, existing.id, root, 'superseded', now);
+    }
+  }
+  const ttlMs = options?.ttlMs;
+  const expiresAt = ttlMs && ttlMs > 0 ? new Date(now.getTime() + ttlMs).toISOString() : undefined;
   const id = messageId(now);
-  const message: Message = { id, ...from, to, at: now.toISOString(), text, ...(notice ? { notice } : {}), ...(data === undefined ? {} : { data }) };
+  const message: Message = {
+    id,
+    ...from,
+    to,
+    at: now.toISOString(),
+    text,
+    ...(notice ? { notice } : {}),
+    ...(topic ? { topic } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(data === undefined ? {} : { data }),
+  };
   writeJsonAtomic(join(queue, `${id}.json`), message);
   return message;
 }
@@ -148,22 +204,23 @@ function messagesIn(dir: string): Message[] {
     .filter((message): message is Message => message !== null);
 }
 
-/** How many messages wait for `agent`, without reading them. */
-export function queuedCount(agent: string, root = inboxRoot()): number {
-  let names: string[];
-  try {
-    names = readdirSync(join(spoolDir(agent, root), 'queue'));
-  } catch {
-    return 0;
-  }
-  let count = 0;
-  for (const name of names) if (name.endsWith('.json') && !name.startsWith('.')) count++;
-  return count;
+/** How many unexpired messages wait for `agent`, retiring any that passed their TTL. */
+export function queuedCount(agent: string, root = inboxRoot(), nowMs = Date.now()): number {
+  return queued(agent, root, nowMs).length;
 }
 
-/** The messages waiting for `agent`, oldest first. */
-export function queued(agent: string, root = inboxRoot()): Message[] {
-  return messagesIn(join(spoolDir(agent, root), 'queue'));
+/** The unexpired messages waiting for `agent`, oldest first; expired ones move to `delivered` as `expired`. */
+export function queued(agent: string, root = inboxRoot(), nowMs = Date.now()): Message[] {
+  const all = messagesIn(join(spoolDir(agent, root), 'queue'));
+  const live: Message[] = [];
+  for (const message of all) {
+    if (message.expiresAt && Date.parse(message.expiresAt) <= nowMs) {
+      markDelivered(agent, message.id, root, 'expired', new Date(nowMs));
+      continue;
+    }
+    live.push(message);
+  }
+  return live;
 }
 
 /** The messages delivered to `agent`, oldest first. */

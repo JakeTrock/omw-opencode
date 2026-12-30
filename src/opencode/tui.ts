@@ -1,19 +1,21 @@
 import { createBridge, type Bridge, type Remote } from '../lib/bridge.ts';
 import { agentInPane } from '../lib/caller.ts';
 import { paneScreen } from '../lib/herdr.ts';
-import { NAME } from '../lib/name.ts';
+import { envVar, NAME } from '../lib/name.ts';
 import { stateDir } from '../lib/paths.ts';
 import { inHerdrPane } from '../lib/processes.ts';
-import { readRegistry, registryPath } from '../lib/registry.ts';
-import { inboxRoot } from '../lib/spool.ts';
+import { readRegistry, registryPath, setTitle } from '../lib/registry.ts';
+import { inboxRoot, presenceOf } from '../lib/spool.ts';
 import type { Surroundings } from '../omp/extension.ts';
 import {
   CHANNEL,
   conversationPath,
   PLUGIN_ID,
+  readSavedSessionMark,
   removeSessionRecord,
   screenInputOf,
   seedSay,
+  sweepOpencodeState,
   writeSay,
   writeSessionRecord,
   type RpcRequest,
@@ -21,10 +23,10 @@ import {
 } from './channel.ts';
 
 /**
- * The OpenCode TUI side of the inbox. Runs inside each pane's TUI process, so `process.pid` and `HERDR_*` are that
- * pane's own. Reads and sets the prompt's textarea directly when it is the sole editor on the session route (falling
- * back to the pane's screen when not), shows the agent's handle and mail in the footer and any waiting-message notice
- * above the composer, and drives the conversation through the server plugin's RPC channel.
+ * The OpenCode TUI side of the inbox. Binds each OpenCode session to its own persistent identity (so switching
+ * `/sessions` re-assumes that session's handle instead of hijacking it onto the pane's prior handle, and opening a
+ * blank pane defers minting until the first turn), keeps the session's mark stable across reconnects so prompt caches
+ * stay warm, and pushes composer drafts in one render-tree walk per tick.
  */
 
 const POLL_MS = 250;
@@ -137,6 +139,8 @@ export interface TuiOptions {
   state?: string;
   inPane?: () => boolean;
   timers?: boolean;
+  /** When false, mints even on an empty startup session (for unit tests); defaults to true in live panes. */
+  deferBlank?: boolean;
   lookScreen?: (socket: string, pane: string) => Promise<string>;
   surroundings?: Partial<Surroundings>;
 }
@@ -233,6 +237,7 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
       const registry = options.surroundings?.registry ?? registryPath();
       const folder = options.folder ?? context.location?.directory ?? process.cwd();
       const lookScreen = options.lookScreen ?? paneScreen;
+      const deferBlank = options.deferBlank ?? options.timers !== false;
       const rpc = context.client.rpc(CHANNEL);
 
       let bridge: Bridge | undefined;
@@ -240,7 +245,9 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
       let ended = false;
       let reported = false;
       let currentSession: string | undefined;
+      let pendingBlankSession: string | undefined;
       let currentRunner: number | undefined;
+      let currentMark: string | undefined;
       let agentId: string | undefined;
       let instructions = '';
       let statusText: string | undefined;
@@ -305,20 +312,24 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
         return route.type === 'session' && (!route.sessionID || !currentSession || route.sessionID === currentSession);
       }
 
-      function findComposer(): EditorNode | null {
-        if (!onSessionView()) return null;
+      /** Single tree walk returning `{ composer, overlay }` so polling never traverses the OpenTUI tree twice. */
+      function inspectEditors(): { composer: EditorNode | null; overlay: boolean } {
+        if (!onSessionView()) return { composer: null, overlay: true };
         const editors = findEditorsIn(context.renderer?.root);
-        if (editors.length > 1) return null;
-        if (editors.length === 1) return editors[0]!;
-        if (isEditor(context.renderer?.currentFocusedRenderable)) return context.renderer!.currentFocusedRenderable;
-        return null;
+        if (editors.length > 1) return { composer: null, overlay: true };
+        if (editors.length === 1) return { composer: editors[0]!, overlay: false };
+        if (isEditor(context.renderer?.currentFocusedRenderable)) {
+          return { composer: context.renderer!.currentFocusedRenderable, overlay: false };
+        }
+        return { composer: null, overlay: false };
       }
 
       function publishInstructions() {
         if (!currentSession || !agentId || !instructions) return;
         const sessionID = currentSession;
-        writeSessionRecord(sessionID, { agentId, panePid: pid, instructions }, state);
-        void rpc.call({ action: 'instruct', sessionID, agentId, panePid: pid, instructions }).catch(failOnce);
+        const mark = currentMark;
+        writeSessionRecord(sessionID, { agentId, panePid: pid, instructions, ...(mark ? { mark } : {}) }, state);
+        void rpc.call({ action: 'instruct', sessionID, agentId, panePid: pid, instructions, ...(mark ? { mark } : {}) }).catch(failOnce);
       }
 
       const remote: Remote = {
@@ -345,17 +356,15 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
           await done;
         },
         fill(text) {
-          const target = findComposer();
+          const { composer: target } = inspectEditors();
           if (!target) return;
           target.setText(text);
           if (typeof target.cursorOffset === 'number') target.cursorOffset = text.length;
         },
         async look() {
-          if (!onSessionView()) return undefined;
-          const editors = findEditorsIn(context.renderer?.root);
-          if (editors.length > 1) return undefined;
-          if (editors.length === 1) return editors[0]!.plainText;
-          if (isEditor(context.renderer?.currentFocusedRenderable)) return context.renderer!.currentFocusedRenderable.plainText;
+          const { composer: target, overlay } = inspectEditors();
+          if (overlay) return undefined;
+          if (target) return target.plainText;
           return screenInputOf(await lookScreen(activeSocket, activePane));
         },
         status(text) {
@@ -375,39 +384,73 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
         },
       };
 
-      async function seedSessionSay(sessionID: string, file: string) {
+      async function loadMessages(sessionID: string): Promise<ReadonlyArray<unknown>> {
         let messages = context.data.session?.message?.list?.(sessionID) ?? [];
         if (!messages.length && context.data.session?.message?.sync) {
           await context.data.session.message.sync(sessionID).catch(() => undefined);
           messages = context.data.session?.message?.list?.(sessionID) ?? [];
         }
-        seedSay(file, newestAssistantText(messages));
+        return messages;
       }
 
-      async function attachSession(sessionID: string) {
-        if (ended || sessionID === currentSession) return;
+      async function attachSession(sessionID: string, forceMint = false) {
+        if (ended) return;
+        if (sessionID === currentSession && (!pendingBlankSession || !forceMint)) return;
         const previous = currentSession;
-        if (previous) {
+        if (previous && previous !== sessionID) {
           settleCompaction(previous, new Error('session switched before compaction finished'));
           removeSessionRecord(previous, pid, state);
           void rpc.call({ action: 'close', sessionID: previous, panePid: pid }).catch(() => undefined);
         }
         currentSession = sessionID;
+        pendingBlankSession = undefined;
         turnText = '';
         attachingTurn = undefined;
         const file = conversationPath(sessionID, state);
-        await seedSessionSay(sessionID, file);
-        const opened = (await rpc.call({ action: 'open', sessionID })) as { serverPid: number; working: boolean };
+        const messages = await loadMessages(sessionID);
+        seedSay(file, newestAssistantText(messages));
+        const opened = (await rpc.call({ action: 'open', sessionID })) as { serverPid: number; working: boolean; title?: string };
         if (ended || currentSession !== sessionID) return;
 
-        if (bridge && currentRunner !== opened.serverPid) {
+        const entries = readRegistry(registry);
+        const sessionOwner = entries.find((entry) => entry.conversation === file);
+        const ownerPresence = sessionOwner ? presenceOf(sessionOwner.id, root) : null;
+        const reusableOwner = sessionOwner && (!ownerPresence || ownerPresence.pid === pid) ? sessionOwner : undefined;
+
+        // Opening a brand-new blank OpenCode pane defers minting until the user actually runs a turn or switches to an existing session.
+        if (deferBlank && !forceMint && !reusableOwner && messages.length === 0 && !opened.working) {
+          if (bridge) {
+            await bridge.stop();
+            bridge = undefined;
+            active = false;
+            agentId = undefined;
+            statusText = undefined;
+            lineText = undefined;
+            refreshSlots();
+          }
+          pendingBlankSession = sessionID;
+          return;
+        }
+
+        const savedMark = readSavedSessionMark(sessionID, state);
+        const needsRebind =
+          Boolean(bridge) &&
+          (currentRunner !== opened.serverPid ||
+            (reusableOwner !== undefined && reusableOwner.id !== agentId) ||
+            (savedMark !== undefined && savedMark !== currentMark));
+
+        if (bridge && needsRebind) {
           await bridge.stop();
           bridge = undefined;
           active = false;
+          agentId = undefined;
         }
+
+        const { composer: currentEditor } = inspectEditors();
 
         if (!bridge) {
           currentRunner = opened.serverPid;
+          const childEnv = reusableOwner ? { ...env, [envVar('AGENT_ID')]: reusableOwner.id } : env;
           bridge = createBridge({
             harness: 'opencode',
             remote,
@@ -417,12 +460,17 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
             folder,
             inPane,
             timers: options.timers,
-            surroundings: { env, root, registry, ...options.surroundings },
+            mark: savedMark,
+            compactPrompt: true,
+            batch: true,
+            contextNotices: true,
+            pushLook: Boolean(currentEditor),
+            surroundings: { ...options.surroundings, env: childEnv, root, registry },
           });
-          const initialEditor = findComposer();
-          if (initialEditor) bridge.edited(initialEditor.plainText);
+          currentMark = bridge.mark;
+          if (currentEditor) bridge.edited(currentEditor.plainText);
           active = await bridge.start();
-          agentId = active ? agentInPane(readRegistry(registry), activePane, activeSocket, root)?.id : undefined;
+          agentId = active ? (reusableOwner?.id ?? agentInPane(readRegistry(registry), activePane, activeSocket, root)?.id) : undefined;
           if (!active || !agentId) {
             await bridge.stop();
             bridge = undefined;
@@ -430,12 +478,14 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
             return;
           }
         } else {
-          const currentEditor = findComposer();
           if (currentEditor) bridge.edited(currentEditor.plainText);
           await bridge.opened(file);
         }
 
+        if (opened.title && agentId) void setTitle(agentId, opened.title, registry).catch(() => undefined);
+        sweepOpencodeState(state, registry);
         publishInstructions();
+
         const localStatus = context.data.session?.status?.(sessionID)?.type;
         const working =
           attachingTurn === 'working' ||
@@ -457,11 +507,11 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
           void enqueue(() => attachSession(route.sessionID!));
         }
         if (!bridge || !active) return;
-        if (!onSessionView() || findEditorsIn(context.renderer?.root).length > 1) {
+        const { composer: target, overlay } = inspectEditors();
+        if (overlay) {
           bridge.edited(undefined);
           return;
         }
-        const target = findComposer();
         if (target) bridge.edited(target.plainText);
       }
 
@@ -484,17 +534,31 @@ export function createTui(makeSlot: SlotFactory, options: TuiOptions = {}) {
         context.data.on('session.inbox.enqueued', (raw) => {
           const data = eventData(raw);
           const sessionID = currentSession;
-          if (!sessionID || data.sessionID !== sessionID || !bridge || !active) return;
+          if (!sessionID || data.sessionID !== sessionID) return;
           const item = data.item as { type?: string; payload?: { text?: string; metadata?: Record<string, unknown> } } | undefined;
           if (item?.type !== 'user' || item.payload?.metadata?.[NAME]) return;
           const text = typeof item.payload?.text === 'string' ? item.payload.text : '';
-          const target = findComposer();
+          if (pendingBlankSession === sessionID) {
+            void enqueue(async () => {
+              await attachSession(sessionID, true);
+              if (bridge && active) await bridge.typed(text);
+            });
+            return;
+          }
+          if (!bridge || !active) return;
+          const { composer: target } = inspectEditors();
           if (target) bridge.edited(target.plainText);
           void enqueue(() => bridge!.typed(text));
         }),
         context.data.on('session.execution.started', (raw) => {
-          if (eventData(raw).sessionID !== currentSession) return;
+          const sessionID = eventData(raw).sessionID;
+          if (typeof sessionID !== 'string' || sessionID !== currentSession) return;
           turnText = '';
+          if (pendingBlankSession === sessionID) {
+            attachingTurn = 'working';
+            void enqueue(() => attachSession(sessionID, true));
+            return;
+          }
           if (!bridge || !active) attachingTurn = 'working';
           else void enqueue(() => bridge!.turnStarted());
         }),

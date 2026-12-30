@@ -12,6 +12,25 @@ import { leave } from './leave.ts';
 import { msg } from './msg.ts';
 import { rename } from './rename.ts';
 import { role } from './role.ts';
+import { leaseCommand, statusCommand } from './status.ts';
 import { theme } from './theme.ts';
 
-export const COMMANDS: Command[] = [msg, agents, inbox, rename, role, groups, joinCommand, leave, theme, draft, codex, installCommand, uninstallCommand, hook, bridge];
+export const COMMANDS: Command[] = [
+  msg,
+  agents,
+  inbox,
+  statusCommand,
+  leaseCommand,
+  rename,
+  role,
+  groups,
+  joinCommand,
+  leave,
+  theme,
+  draft,
+  codex,
+  installCommand,
+  uninstallCommand,
+  hook,
+  bridge,
+];

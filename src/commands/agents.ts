@@ -5,7 +5,7 @@ import { GROUP_NAME, memberOf, usesGroups } from '../lib/groups.ts';
 import { NAME } from '../lib/name.ts';
 import { tilde } from '../lib/paths.ts';
 import { readRegistry, type AgentEntry } from '../lib/registry.ts';
-import { presenceOf, queuedCount, type Presence } from '../lib/spool.ts';
+import { presenceOf, queuedCount, readDraft, type Presence } from '../lib/spool.ts';
 
 const USAGE = '[--group <name>] [--all] [--full] [--json]';
 
@@ -14,6 +14,7 @@ export interface AgentRow {
   entry: AgentEntry;
   groups: string[];
   presence: Presence | null;
+  hasDraft?: boolean;
   waiting: number;
   words: LastWords;
 }
@@ -30,6 +31,7 @@ export interface AgentJson {
   pane: string | null;
   session: string | null;
   conversation: string | null;
+  title?: string;
   running: boolean;
   /** Null when it does not run. */
   state: Presence['state'] | null;
@@ -38,10 +40,12 @@ export interface AgentJson {
 }
 
 function asJson({ entry, groups, presence, waiting, words }: AgentRow): AgentJson {
-  const { id, handle, role, folder, harness, pane, session, conversation } = entry;
+  const { id, handle, role, folder, harness, pane, session, conversation, title } = entry;
   return {
     id, handle, role, groups, folder, harness, pane, session,
-    conversation: conversation ?? null, running: presence !== null, state: presence?.state ?? null, waiting, lastSaid: words,
+    conversation: conversation ?? null,
+    ...(title ? { title } : {}),
+    running: presence !== null, state: presence?.state ?? null, waiting, lastSaid: words,
   };
 }
 
@@ -55,14 +59,21 @@ export function saidCell(words: LastWords, max: number): string {
 export function rowLines(rows: AgentRow[], me: string | undefined, full: boolean): string[] {
   // Without groups in use, the column would say the same of everyone.
   const grouped = rows.some((row) => usesGroups(row.groups));
-  const table = [['AGENT', 'IN', ...(grouped ? ['GROUPS'] : []), 'FOLDER', 'NOW', 'WAITING', 'LAST SAID']];
+  const titled = rows.some((row) => Boolean(row.entry.title));
+  const table = [['AGENT', 'IN', ...(grouped ? ['GROUPS'] : []), 'FOLDER', ...(titled ? ['TITLE'] : []), 'NOW', 'WAITING', 'LAST SAID']];
   for (const row of rows) {
+    const nowText = !row.presence
+      ? 'not running'
+      : row.presence.state === 'idle' && row.hasDraft
+        ? 'idle (draft)'
+        : row.presence.state;
     table.push([
       row.entry.id === me ? `${row.entry.handle} (you)` : row.entry.handle,
       row.entry.harness,
       ...(grouped ? [row.groups.join(',')] : []),
       tilde(row.entry.folder),
-      row.presence ? row.presence.state : 'not running',
+      ...(titled ? [row.entry.title ? flat(row.entry.title, 42) : '-'] : []),
+      nowText,
       String(row.waiting),
       full ? '' : saidCell(row.words, 100),
     ]);
@@ -113,7 +124,8 @@ export const agents: Command = {
         continue;
       }
       const words = entry.conversation ? lastWords(entry.conversation) : { text: null, recap: null };
-      rows.push({ entry, groups, presence, waiting, words });
+      const hasDraft = Boolean(presence?.state === 'idle' && readDraft(entry.id)?.text.trim());
+      rows.push({ entry, groups, presence, hasDraft, waiting, words });
     }
     if (json) {
       console.log(JSON.stringify({ you: me?.id ?? null, agents: rows.map(asJson) }));

@@ -40,7 +40,7 @@ const kept: true[] = [
   true satisfies Keeps<Presence, { id: string; pid: number; pane: string | null; socket: string | null; state: 'idle' | 'working'; at: string }>,
   true satisfies Keeps<Message, {
     id: string; kind: 'agent' | 'automation' | 'unverified'; from: string; fromId: string | null; fromGroup: string | null; to: string; at: string; text: string;
-    delivered?: { at: string; how: 'woke' | 'aside' | 'plugin' };
+    delivered?: { at: string; how: 'woke' | 'aside' | 'plugin' | 'expired' | 'superseded' };
   }>,
   true satisfies Keeps<LogEntry, { at: string; event: string; text: string; message?: string }>,
 ];

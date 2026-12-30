@@ -5,12 +5,13 @@ import { HARNESSES } from '../lib/harness.ts';
 import { wakeIdle } from '../lib/hooks.ts';
 import { NAME } from '../lib/name.ts';
 import { findEntry, readRegistry, type AgentEntry } from '../lib/registry.ts';
-import { presenceOf, queuedCount, queueMessage } from '../lib/spool.ts';
+import { DEFAULT_NOTICE_TTL_MS, parseDurationMs, presenceOf, queuedCount, queueMessage, TOPIC_NAME, type QueueOptions } from '../lib/spool.ts';
 
-const USAGE = '(<agent> | --group <name>) <text...> [--no-wake] [--automation <name>] [--data <json>]   (or the text on stdin)';
+const USAGE =
+  '(<agent> | --group <name>) <text...> [--no-wake] [--topic <key>] [--ttl <duration|none>] [--automation <name>] [--data <json>]   (or the text on stdin)';
 
 /** Queues a notice for each member of a group but the sender, as the group's rules let it: one refused stops no other. */
-function tellGroup(group: string, caller: Caller, entries: AgentEntry[], text: string, data: unknown): number {
+function tellGroup(group: string, caller: Caller, entries: AgentEntry[], text: string, data: unknown, queueOpts: QueueOptions): number {
   if (caller.entry && !memberOf(caller.entry).includes(group)) {
     console.error(`Not sent: you are not in ${group} (you are in ${memberOf(caller.entry).join(', ')}).`);
     return 1;
@@ -26,7 +27,7 @@ function tellGroup(group: string, caller: Caller, entries: AgentEntry[], text: s
       console.error(`Not sent to ${to.handle}: ${way.refused}`);
       continue;
     }
-    queueMessage(to.id, { ...caller.sender, fromGroup: way.via }, text, undefined, undefined, data, true);
+    queueMessage(to.id, { ...caller.sender, fromGroup: way.via }, text, undefined, undefined, data, true, queueOpts);
     told.push(to.handle);
   }
   if (!told.length) {
@@ -42,13 +43,29 @@ export const msg: Command = {
   summary: 'Messages an agent you share a group with: delivered at its next step, or wakes it if idle (--no-wake: waits for its next turn)',
   usage: USAGE,
   async run(args) {
-    const parsed = parseOptions(args, ['automation', 'data', 'group'], ['no-wake']);
+    const parsed = parseOptions(args, ['automation', 'data', 'group', 'topic', 'ttl'], ['no-wake']);
     if (typeof parsed === 'string') {
       console.error(parsed);
       return 1;
     }
-    const { group } = parsed.options;
+    const { group, topic } = parsed.options;
     const notice = parsed.flags.has('no-wake');
+    if (topic !== undefined && !TOPIC_NAME.test(topic)) {
+      console.error(`Invalid --topic "${topic}": use letters, digits, ., _, : and -.`);
+      return 1;
+    }
+    let ttlMs: number | undefined;
+    if (parsed.options.ttl !== undefined) {
+      const parsedTtl = parseDurationMs(parsed.options.ttl);
+      if (parsedTtl === null) {
+        console.error(`Invalid --ttl "${parsed.options.ttl}": use <n>s, <n>m, <n>h, <n>d or none.`);
+        return 1;
+      }
+      ttlMs = parsedTtl || undefined;
+    } else if (notice) {
+      ttlMs = DEFAULT_NOTICE_TTL_MS;
+    }
+    const queueOpts: QueueOptions = { ...(topic ? { topic } : {}), ...(ttlMs ? { ttlMs } : {}) };
     const words = parsed.rest.slice();
     const target = group === undefined ? words.shift() : undefined;
     if (group === undefined && target === undefined) {
@@ -84,7 +101,7 @@ export const msg: Command = {
       return 1;
     }
     if (group !== undefined) {
-      const code = tellGroup(group, caller, entries, text, data);
+      const code = tellGroup(group, caller, entries, text, data, queueOpts);
       if (code === 0 && caller.why) console.error(`Sent as unverified, not as an agent: ${caller.why}`);
       return code;
     }
@@ -104,7 +121,7 @@ export const msg: Command = {
     }
     // Counted before: a live inbox may take the message before this line runs.
     const ahead = queuedCount(to.id);
-    const message = queueMessage(to.id, { ...caller.sender, fromGroup: way.via }, text, undefined, undefined, data, notice);
+    const message = queueMessage(to.id, { ...caller.sender, fromGroup: way.via }, text, undefined, undefined, data, notice, queueOpts);
     const through = way.via && way.via !== DEFAULT_GROUP ? ` in ${way.via}` : '';
     const queuedFor = `Queued for ${to.handle}, ${message.kind} from ${message.from}${through}${ahead ? `, behind ${ahead} other${ahead === 1 ? '' : 's'}` : ''}`;
     if (!presenceOf(to.id)) console.log(`${queuedFor}. Its ${to.harness} is not running: delivered when it is resumed (${HARNESSES[to.harness]?.resume ?? to.harness}).`);

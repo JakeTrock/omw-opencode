@@ -25,9 +25,11 @@ message any agent you share a group with. Your handle and groups are in your sys
 
 | Command | What it does |
 |---|---|
-| `omw agents` | Agents you share a group with: groups, folder, `working`, `idle` or `not running`, pending messages, last reply. `--group <name>` for another group, `--all` to include stopped agents, `--full` for whole texts. |
+| `omw agents` | Agents you share a group with: groups, folder, session title, `working`, `idle` (`idle (draft)` when unsent text holds wakes) or `not running`, pending messages, last reply. `--group <name>` for another group, `--all` to include stopped agents, `--full` for whole texts. |
+| `omw lease <resource> "<note>" --ttl 1m` | Acquire or renew an exclusive zero-token TTL lease on a shared machine resource (such as `vpn`, `gpu`, or a port); `omw lease <resource> --release` frees it immediately. Exits 1 naming the current holder if busy. Prefer `omw lease` / `omw status` over group broadcasts for shared hardware turns. |
+| `omw status [<topic> ["<text>"] [--ttl 30m]]` | Read or update the zero-token shared status board (`--clear` removes a topic). |
 | `omw msg <handle> "<text>"` | Message an agent. If idle, it wakes; if working, it reads the message at its next step. Long text: `omw msg <handle> < file.md`. |
-| `omw msg --group <name> --no-wake "<text>"` | Tell everyone in a group something that needs no answer. Wakes nobody: each reads it at its next step or in its next turn. |
+| `omw msg --group <name> --no-wake [--topic <key>] [--ttl 15m] "<text>"` | Tell everyone in a project group something that needs no answer. Wakes nobody, defaults to `--ttl 15m` (`--ttl none` disables expiry), and `--topic <key>` replaces older unread notices on the same topic. |
 | `omw groups` | Every group: running and total agents, rules (closed, policy, context). |
 | `omw join <group>`, `omw leave <group>` | Change your groups. A group is made on first join; in none, you are in `personal`. |
 | `omw rename <name>`, `omw role <role>` | Only when the owner asks: change your name or role (`none` clears it). Your old name still reaches you. |

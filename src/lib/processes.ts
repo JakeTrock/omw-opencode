@@ -31,14 +31,59 @@ function procStat(pid: number): { name: string; fields: string[] } | null {
   return { name: stat.slice(stat.indexOf('(') + 1, close), fields: stat.slice(close + 2).split(' ') };
 }
 
+export interface DarwinProcess extends ProcessInfo {
+  started: string;
+}
+
+const DARWIN_LINE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
+
+/** Parses `ps -axo pid=,ppid=,tty=,lstart=,comm=` on macOS into one snapshot table. */
+export function parseDarwinProcesses(text: string): Map<number, DarwinProcess> {
+  const processes = new Map<number, DarwinProcess>();
+  for (const line of text.split('\n')) {
+    const match = DARWIN_LINE.exec(line);
+    if (!match) continue;
+    const rawTty = match[3]!;
+    processes.set(Number(match[1]), {
+      parent: Number(match[2]),
+      terminal: rawTty === '??' || rawTty === '-' ? '' : rawTty,
+      started: match[4]!.replace(/\s+/g, ' '),
+      name: basename(match[5]!.trim()),
+    });
+  }
+  return processes;
+}
+
+const DARWIN_LIST_MS = 1000;
+let darwinList: { at: number; processes: Map<number, DarwinProcess> } | null = null;
+
+function darwinTable(): Map<number, DarwinProcess> {
+  const now = Date.now();
+  if (!darwinList || now - darwinList.at > DARWIN_LIST_MS) {
+    const out = spawnSync('ps', ['-axo', 'pid=,ppid=,tty=,lstart=,comm='], { encoding: 'utf8' }).stdout ?? '';
+    darwinList = { at: now, processes: parseDarwinProcesses(out) };
+  }
+  return darwinList.processes;
+}
+
+function darwinProcess(pid: number): DarwinProcess | null {
+  const table = darwinTable();
+  const hit = table.get(pid);
+  if (hit) return hit;
+  // A child spawned within DARWIN_LIST_MS (such as `omw` itself) refreshes the snapshot once on miss.
+  const out = spawnSync('ps', ['-axo', 'pid=,ppid=,tty=,lstart=,comm='], { encoding: 'utf8' }).stdout ?? '';
+  darwinList = { at: Date.now(), processes: parseDarwinProcesses(out) };
+  return darwinList.processes.get(pid) ?? null;
+}
+
 /**
- * When a process started, in clock ticks since boot (Linux), so a pid the system gave again to another process is not
- * taken for the first; null where the system does not say cheaply, or when it is gone.
+ * When a process started (clock ticks since boot on Linux, `lstart` on macOS), so a pid the system gave again to
+ * another process is not taken for the first; null where the system does not say cheaply, or when it is gone.
  */
 export function processStart(pid: number): string | null {
-  if (process.platform !== 'linux') return null;
-  // Field 22, starttime.
-  return procStat(pid)?.fields[19] ?? null;
+  if (process.platform === 'linux') return procStat(pid)?.fields[19] ?? null;
+  if (process.platform === 'darwin') return darwinProcess(pid)?.started ?? null;
+  return null;
 }
 
 /** Every process, one line each: `pid ppid name`. */
@@ -68,9 +113,10 @@ function windowsProcess(pid: number): ProcessInfo | null {
   return windowsList.processes.get(pid) ?? null;
 }
 
-/** A process from /proc on Linux, PowerShell on Windows, else `ps` (macOS); null when it is gone. */
+/** A process from /proc on Linux, PowerShell on Windows, or a cached `ps` snapshot on macOS; null when it is gone. */
 export const processOf: ProcessLookup = (pid) => {
   if (process.platform === 'win32') return windowsProcess(pid);
+  if (process.platform === 'darwin') return darwinProcess(pid);
   if (process.platform === 'linux') {
     const stat = procStat(pid);
     if (!stat) return null;
@@ -102,6 +148,9 @@ function childrenOf(pid: number): number[] {
   if (process.platform === 'win32') {
     windowsProcess(pid);
     return [...windowsList!.processes].filter(([, info]) => info.parent === pid).map(([child]) => child);
+  }
+  if (process.platform === 'darwin') {
+    return [...darwinTable()].filter(([, info]) => info.parent === pid).map(([child]) => child);
   }
   let out: string;
   if (process.platform === 'linux') {

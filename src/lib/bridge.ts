@@ -61,10 +61,21 @@ export interface BridgeOptions {
   /** For tests. */
   surroundings?: Partial<Surroundings>;
   timers?: boolean;
+  /** Reuses an existing session mark across reconnects so prompt caches stay intact. */
+  mark?: string;
+  /** Uses compact system prompt lines when the harness already advertises the `omw` skill. */
+  compactPrompt?: boolean;
+  /** Batches multiple simultaneously deliverable wakes or asides into one combined submission. */
+  batch?: boolean;
+  /** Leaves `--no-wake` notices in `queue/` for the server `context` hook to inject with zero extra turns. */
+  contextNotices?: boolean;
+  /** The TUI pushes `edited()` every tick, so the bridge's separate `LOOK_MS` timer is skipped unless `edited(undefined)` falls back. */
+  pushLook?: boolean;
 }
 
 /** What the harness's side tells the inbox. */
 export interface Bridge {
+  readonly mark?: string;
   /** Finds who the agent is; false when it is none (outside herdr, kept out by a plugin). */
   start(): Promise<boolean>;
   turnStarted(): Promise<void>;
@@ -159,7 +170,7 @@ export function createBridge(options: BridgeOptions): Bridge {
       if (!result || typeof result !== 'object' || !('systemPrompt' in result) || !Array.isArray(result.systemPrompt)) continue;
       for (const line of result.systemPrompt) lines.push(line);
     }
-    if (lines.length) lines.push(REPLY_LINE);
+    if (lines.length && !options.compactPrompt) lines.push(REPLY_LINE);
     const text = lines.join('\n');
     if (text === instructions) return;
     instructions = text;
@@ -206,12 +217,18 @@ export function createBridge(options: BridgeOptions): Bridge {
     stoppedMs: Infinity,
     changed: () => void instruct().catch(failed),
     seen: remote.look && (() => Date.now() - seenAt < SEEN_MS),
+    mark: options.mark,
+    compactPrompt: options.compactPrompt,
+    batch: options.batch,
+    contextNotices: options.contextNotices,
   });
 
   let looking = false;
+  let pushedSinceStart = false;
   /** Reads the input box while something waits for it to be free. */
   async function look() {
     if (looking || !idle || !inbox.wants()) return;
+    if (options.pushLook && pushedSinceStart && Date.now() - seenAt < SEEN_MS) return;
     looking = true;
     try {
       const read = await remote.look!();
@@ -229,11 +246,17 @@ export function createBridge(options: BridgeOptions): Bridge {
   }
 
   return {
+    get mark() {
+      return inbox.mark;
+    },
     async start() {
       await emit('session_start');
       await inbox.started;
       await instruct();
-      if (remote.look && instructions && options.timers !== false) looker = setInterval(() => void look(), LOOK_MS);
+      if (remote.look && instructions && options.timers !== false && !options.pushLook) {
+        looker = setInterval(() => void look(), LOOK_MS);
+        looker.unref?.();
+      }
       return instructions !== '';
     },
     async turnStarted() {
@@ -249,8 +272,13 @@ export function createBridge(options: BridgeOptions): Bridge {
       await emit('input', { text, source: 'interactive' });
     },
     edited(text) {
-      if (text === undefined) seenAt = 0;
-      else editor = text;
+      if (text === undefined) {
+        seenAt = 0;
+      } else {
+        editor = text;
+        pushedSinceStart = true;
+        seenAt = Date.now();
+      }
     },
     async compacted(tokensBefore) {
       await emit('session_compact', { compactionEntry: { tokensBefore } });

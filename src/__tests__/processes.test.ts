@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { inHerdrPane, parseWindowsProcesses, runsWithin, type ProcessLookup } from '../lib/processes.ts';
+import { inHerdrPane, parseDarwinProcesses, parseWindowsProcesses, processStart, runsWithin, type ProcessLookup } from '../lib/processes.ts';
 
 /**
  * A machine: herdr (10) runs a pane whose shell (20) and omp (30) have its terminal, pts/1; that omp's bash tool (40),
@@ -78,4 +78,17 @@ test('runsWithin stops at a nested harness process even when its Unix binary end
   const lookup: ProcessLookup = (pid) => tree.get(pid) ?? null;
   expect(runsWithin(20, 40, lookup)).toBe(false);
   expect(runsWithin(30, 40, lookup)).toBe(true);
+});
+
+test('parseDarwinProcesses parses macOS ps snapshots with lstart timestamps, and processStart reports this process on Linux/macOS', () => {
+  const sample = [
+    '    1     0 ??       Thu Nov 12 12:34:20 2026     /sbin/launchd',
+    '  520   100 ttys004  Tue Dec 29 22:15:03 2026     /Users/u/.local/bin/opencode.exe',
+  ].join('\n');
+  const parsed = parseDarwinProcesses(sample);
+  expect(parsed.get(1)).toEqual({ parent: 0, terminal: '', started: 'Thu Nov 12 12:34:20 2026', name: 'launchd' });
+  expect(parsed.get(520)).toEqual({ parent: 100, terminal: 'ttys004', started: 'Tue Dec 29 22:15:03 2026', name: 'opencode.exe' });
+  if (process.platform === 'linux' || process.platform === 'darwin') {
+    expect(processStart(process.pid)).toBeTruthy();
+  }
 });

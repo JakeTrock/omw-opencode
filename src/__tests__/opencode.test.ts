@@ -1,14 +1,26 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { rowLines } from '../commands/agents.ts';
 import { checkOpencode, install, opencodeProblem, uninstall } from '../commands/install.ts';
+import { leaseCommand, statusCommand } from '../commands/status.ts';
+import { acquireLease, boardPath, clearBoardStatus, readBoard, setBoardStatus } from '../lib/board.ts';
 import { callerOf } from '../lib/caller.ts';
 import { lastWords } from '../lib/conversation.ts';
 import { envVar, NAME } from '../lib/name.ts';
-import { editRegistry, readRegistry } from '../lib/registry.ts';
+import { editRegistry, folderHandle, projectSlugOf, readRegistry } from '../lib/registry.ts';
 import { delivered, queueMessage, readDraft, readLog, requestDraft, writePresence } from '../lib/spool.ts';
-import { CHANNEL, conversationPath, screenInputOf, type RpcRequest, type RpcResponse } from '../opencode/channel.ts';
-import { createServer, type StoredSession } from '../opencode/server.ts';
+import {
+  CHANNEL,
+  conversationPath,
+  screenInputOf,
+  sweepOpencodeState,
+  writeSay,
+  writeSessionRecord,
+  type RpcRequest,
+  type RpcResponse,
+} from '../opencode/channel.ts';
+import { createServer, type ContextMessage, type StoredSession } from '../opencode/server.ts';
 import { createOpentuiSlot, createTui, findEditorIn, type EditorNode, type OpentuiChunk, type SlotFactory, type SlotWrap } from '../opencode/tui.ts';
 import { scratchDir } from './scratch.ts';
 
@@ -172,7 +184,10 @@ test('OpenCode TUI and server parts protect typing and dialogs, deliver syntheti
   const synthetics: { sessionID: string; text: string; delivery?: string; resume?: boolean; description?: string; metadata?: Record<string, unknown> }[] = [];
   let interrupted = 0;
   let compacted = 0;
-  const hooks = new Map<string, ((event: { sessionID: string; system: { type: 'text'; text: string }[] }) => void | Promise<void>)[]>();
+  const hooks = new Map<
+    string,
+    ((event: { sessionID: string; system: { type: 'text'; text: string }[]; messages?: ContextMessage[] }) => void | Promise<void>)[]
+  >();
   const subscribedTypes: (string[] | undefined)[] = [];
   const serverEvents: { type?: string; data?: Record<string, unknown> }[] = [];
   let pushServerEvent: (() => void) | undefined;
@@ -295,14 +310,22 @@ test('OpenCode TUI and server parts protect typing and dialogs, deliver syntheti
   expect(agent).toMatchObject({ harness: 'opencode', pane: 'w2:p1', folder });
   expect(lastWords(conversationPath('ses_main', state)).text).toBe('Finished the schema.');
 
-  // Context hook injects this agent's identity and envelope instructions; non-pane sessions get nothing.
-  const runHook = async (name: string, sessionID: string) => {
+  // Context hook injects compact identity + envelope instructions (~75% smaller than full CLI help); non-pane sessions get nothing.
+  const runHook = async (
+    name: string,
+    sessionID: string,
+    messages?: { id?: string; role: 'system' | 'user' | 'assistant' | 'tool'; content: { type: string; text?: string }[] }[],
+  ) => {
     const system: { type: 'text'; text: string }[] = [];
-    for (const callback of hooks.get(name) ?? []) await callback({ sessionID, system });
-    return system;
+    for (const callback of hooks.get(name) ?? []) await callback({ sessionID, system, messages });
+    return { system, messages };
   };
-  expect((await runHook('context', 'ses_main'))[0]?.text).toContain(`You are ${agent!.handle}`);
-  expect(await runHook('context', 'ses_other')).toEqual([]);
+  const firstPrompt = (await runHook('context', 'ses_main')).system[0]?.text ?? '';
+  expect(firstPrompt).toContain(`You are ${agent!.handle}`);
+  expect(firstPrompt.length).toBeLessThan(600);
+  const firstMark = /<\w+_([0-9a-z]+) \.\.\.>/i.exec(firstPrompt)?.[1];
+  expect(firstMark).toBeTruthy();
+  expect((await runHook('context', 'ses_other')).system).toEqual([]);
 
   // callerOf resolves OPENCODE_SESSION_ID for the pane session, spawned subagents, and pre-reload resumed subagents.
   expect(callerOf(readRegistry(registry), undefined, { OPENCODE_SESSION_ID: 'ses_main' }, folder, inbox).entry?.id).toBe(agent!.id);
@@ -310,7 +333,7 @@ test('OpenCode TUI and server parts protect typing and dialogs, deliver syntheti
   pushServerEvent?.();
   await Bun.sleep(20);
   expect(callerOf(readRegistry(registry), undefined, { OPENCODE_SESSION_ID: 'ses_child' }, folder, inbox).entry?.id).toBe(agent!.id);
-  expect(await runHook('context', 'ses_resumed_child')).toEqual([]);
+  expect((await runHook('context', 'ses_resumed_child')).system).toEqual([]);
   expect(callerOf(readRegistry(registry), undefined, { OPENCODE_SESSION_ID: 'ses_resumed_child' }, folder, inbox).entry?.id).toBe(agent!.id);
 
   // Cardinal Invariant #2: another OpenCode pane sharing serverPid (runner) cannot be impersonated via OMW_AGENT_ID or HERDR_PANE_ID.
@@ -414,18 +437,36 @@ test('OpenCode TUI and server parts protect typing and dialogs, deliver syntheti
   emit('session.execution.succeeded', { sessionID: 'ses_main' });
   await liveHandle!.settled();
 
-  // Mid-turn: asides steer synthetically with resume: true, and notices queue synthetically with resume: false.
+  // Mid-turn: asides batch & steer synthetically; `--no-wake` notices NEVER create synthetic turns, injecting via `context` hook instead.
   emit('session.execution.started', { sessionID: 'ses_main' });
   await liveHandle!.settled();
   queueMessage(agent!.id, { kind: 'agent', from: 'AgentPeer', fromId: `${NAME}_peer01`, fromGroup: null }, 'Moved billing/export.ts.', inbox);
-  queueMessage(agent!.id, { kind: 'agent', from: 'AgentPeer', fromId: `${NAME}_peer01`, fromGroup: null }, 'FYI port moved to 4000.', inbox, new Date(), undefined, true);
-  for (let i = 0; i < 20 && synthetics.length < 4; i++) await Bun.sleep(60);
-  expect(synthetics.slice(2)).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ sessionID: 'ses_main', delivery: 'steer', resume: true, text: expect.stringContaining('Moved billing/export.ts.') }),
-      expect.objectContaining({ sessionID: 'ses_main', delivery: 'queue', resume: false, text: expect.stringContaining('FYI port moved to 4000.') }),
-    ]),
-  );
+  queueMessage(agent!.id, { kind: 'agent', from: 'AgentPeer', fromId: `${NAME}_peer01`, fromGroup: null }, 'FYI old port 3999.', inbox, new Date(), undefined, true, {
+    topic: 'port',
+    ttlMs: 60_000,
+  });
+  queueMessage(agent!.id, { kind: 'agent', from: 'AgentPeer', fromId: `${NAME}_peer01`, fromGroup: null }, 'FYI port moved to 4000.', inbox, new Date(), undefined, true, {
+    topic: 'port',
+    ttlMs: 60_000,
+  });
+  queueMessage(agent!.id, { kind: 'agent', from: 'AgentPeer', fromId: `${NAME}_peer01`, fromGroup: null }, 'Expired notice.', inbox, new Date(Date.now() - 10_000), undefined, true, {
+    ttlMs: 1_000,
+  });
+  for (let i = 0; i < 20 && synthetics.length < 3; i++) await Bun.sleep(60);
+  expect(synthetics).toHaveLength(3);
+  expect(synthetics[2]).toMatchObject({ sessionID: 'ses_main', delivery: 'steer', resume: true, text: expect.stringContaining('Moved billing/export.ts.') });
+
+  // Context hook preserves the exact same mark after TUI restart, drops expired/superseded notices, and injects the live notice into `messages` with 0 extra turns.
+  const turnMessages = [{ id: 'msg_u1', role: 'user' as const, content: [{ type: 'text', text: 'Continue.' }] }];
+  const hooked = await runHook('context', 'ses_main', turnMessages);
+  expect(hooked.system[0]?.text).toContain(`<${NAME}_${firstMark} ...>`);
+  expect(hooked.messages).toHaveLength(2);
+  expect(hooked.messages![0]?.content[0]?.text).toContain('FYI port moved to 4000.');
+  expect(hooked.messages![0]?.content[0]?.text).not.toContain('FYI old port 3999.');
+  expect(hooked.messages![0]?.content[0]?.text).not.toContain('Expired notice.');
+  const ways = delivered(agent!.id, inbox).map((item) => item.delivered?.how);
+  expect(ways).toContain('superseded');
+  expect(ways).toContain('expired');
 
   // Multi-block assistant replies join in LAST SAID, and `<sessionID>.jsonl` stays one bounded line.
   emit('session.text.ended', { sessionID: 'ses_main', text: 'Part one.' });
@@ -441,7 +482,7 @@ test('OpenCode TUI and server parts protect typing and dialogs, deliver syntheti
   for (let i = 0; i < 20 && compacted < 1; i++) await Bun.sleep(60);
   expect(compacted).toBe(1);
   expect(readLog(agent!.id, inbox).map((entry) => entry.event)).not.toContain('compact_done');
-  const compactionSystem = await runHook('compaction', 'ses_main');
+  const compactionSystem = (await runHook('compaction', 'ses_main')).system;
   expect(compactionSystem.map((part) => part.text)).toContain('Keep invoice notes.');
   emit('session.compaction.ended', { sessionID: 'ses_main', tokens: { input: 12_000, cache: { read: 30_000, write: 500 } } });
   await liveHandle!.settled();
@@ -460,4 +501,178 @@ test('OpenCode TUI and server parts protect typing and dialogs, deliver syntheti
   liveHandle!();
   stopServer?.();
   pushServerEvent?.();
+});
+
+test('fork UX: project-slug handles, deferred blank panes, session-bound identity on switch, batched wakes, title/draft table, and state GC', async () => {
+  const state = join(root, 'state');
+  const inbox = join(state, 'inbox');
+  const registry = join(state, 'agents.json');
+  const home = join(root, 'home');
+  const repo = join(home, 'work', 'billing-api');
+  const sub = join(repo, 'packages', 'core');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(sub, { recursive: true });
+
+  expect(projectSlugOf(home, home)).toEqual({ slug: 'home', repoGroup: null });
+  expect(projectSlugOf(join(home, 'Desktop'), home)).toEqual({ slug: 'desktop', repoGroup: null });
+  expect(projectSlugOf(sub, home)).toEqual({ slug: 'billing-api', repoGroup: 'billing-api' });
+  expect(folderHandle(sub, null, [], home)).toBe('billing-api');
+  expect(folderHandle(sub, null, ['billing-api'], home)).toBe('billing-api-2');
+  expect(folderHandle(sub, 'reviewer', [], home)).toBe('reviewer-billing-api');
+
+  const sessions = new Map<string, StoredSession>([
+    ['ses_blank', { id: 'ses_blank' }],
+    ['ses_existing', { id: 'ses_existing', title: 'Invoice webhook migration' }],
+  ]);
+  const synthetics: { sessionID: string; text: string; delivery?: string; resume?: boolean }[] = [];
+  let rpcHandler!: { call(input: RpcRequest): Promise<RpcResponse> };
+  const server = createServer({ state, root: inbox, pid: process.pid });
+  const stopServer = await server.setup({
+    session: {
+      get: async ({ sessionID }) => sessions.get(sessionID),
+      synthetic: async (input) => void synthetics.push(input),
+      interrupt: async () => {},
+      compact: async () => {},
+      hook: async () => {},
+    },
+    rpc: { register: async (_def, handlers) => void (rpcHandler = handlers) },
+  });
+
+  // Seed an existing session-owned agent in pane w1:p1 (not running right now).
+  const existingFile = conversationPath('ses_existing', state);
+  writeSay(existingFile, 'Ready for v2.');
+  const originalOwner = await editRegistry((entries) => {
+    const entry = {
+      id: `${NAME}_orig01`,
+      handle: 'billing-api',
+      role: null,
+      groups: ['billing-api', 'personal'],
+      folder: repo,
+      harness: 'opencode',
+      created: new Date().toISOString(),
+      pane: 'w1:p1',
+      session: 'test',
+      conversation: existingFile,
+    };
+    entries.push(entry);
+    return entry;
+  }, registry);
+
+  // Also plant a dead child subagent `.json` and an orphaned `.jsonl` to verify `sweepOpencodeState`.
+  writeSessionRecord('ses_dead_sub', { agentId: originalOwner.id, panePid: 999_993, instructions: '', parentSessionID: 'ses_existing' }, state);
+  writeSay(conversationPath('ses_orphan', state), 'orphan');
+
+  const editor: EditorNode = { plainText: '', setText(t) { this.plainText = t; } };
+  const listeners = new Map<string, ((event: unknown) => void)[]>();
+  const emit = (type: string, data: Record<string, unknown>) => {
+    for (const listener of listeners.get(type) ?? []) listener({ type, data });
+  };
+  let route: { type: string; sessionID?: string } = { type: 'session', sessionID: 'ses_blank' };
+  const makeSlot: SlotFactory = (_r, id) => ({ view: id, isDestroyed: () => false, destroy() {}, set() {} });
+
+  // Pane w2:p9 opens on a brand-new blank session (`ses_blank`): `deferBlank: true` mints NO throwaway ghost agent!
+  const pane2Env = { HERDR_PANE_ID: 'w2:p9', HERDR_SOCKET_PATH: SOCKET, HERDR_WORKSPACE_ID: 'w2' };
+  const tui = createTui(makeSlot, {
+    env: pane2Env,
+    folder: home,
+    pid: process.pid,
+    state,
+    inPane: () => true,
+    timers: true,
+    deferBlank: true,
+    surroundings: { root: inbox, registry },
+  });
+  const handle = await tui.setup({
+    renderer: { root: { children: [editor] } },
+    client: { rpc: () => rpcHandler },
+    data: {
+      on(type, handler) {
+        const list = listeners.get(type) ?? [];
+        list.push(handler);
+        listeners.set(type, list);
+        return () => {};
+      },
+      session: {
+        message: {
+          list: (sid) => (sid === 'ses_existing' ? [{ type: 'assistant', content: [{ type: 'text', text: 'Ready for v2.' }] }] : []),
+        },
+      },
+    },
+    ui: { router: { current: () => route }, slot: () => () => {} },
+  });
+  expect(readRegistry(registry)).toHaveLength(1);
+
+  // Switching `/sessions` to `ses_existing` re-assumes `originalOwner` (`billing-api`) instead of minting or hijacking!
+  queueMessage(originalOwner.id, { kind: 'agent', from: 'checkout-web', fromId: `${NAME}_peer01`, fromGroup: null }, 'Wake one.', inbox);
+  queueMessage(originalOwner.id, { kind: 'agent', from: 'search-worker', fromId: `${NAME}_peer02`, fromGroup: null }, 'Wake two.', inbox);
+  route = { type: 'session', sessionID: 'ses_existing' };
+  emit('tui.session.select', { sessionID: 'ses_existing' });
+  await handle!.settled();
+
+  // Both queued wakes batch into ONE single synthetic turn, `agents.json` still has 1 entry (`billing-api`), and dead/orphan files were swept!
+  for (let i = 0; i < 20 && !synthetics.length; i++) await Bun.sleep(60);
+  expect(synthetics).toHaveLength(1);
+  expect(synthetics[0]?.text).toContain('Wake one.');
+  expect(synthetics[0]?.text).toContain('Wake two.');
+
+  const allEntries = readRegistry(registry);
+  expect(allEntries).toHaveLength(1);
+  expect(allEntries[0]?.id).toBe(originalOwner.id);
+  expect(allEntries[0]?.conversation).toBe(existingFile);
+  for (let i = 0; i < 10 && !readRegistry(registry)[0]?.title; i++) await Bun.sleep(20);
+  expect(readRegistry(registry)[0]?.title).toBe('Invoice webhook migration');
+  expect(existsSync(conversationPath('ses_orphan', state))).toBe(false);
+  expect(sweepOpencodeState(state, registry)).toEqual({ removedRecords: 0, removedMirrors: 0 });
+
+  // `rowLines` renders the OpenCode TITLE column and `idle (draft)` when unsent composer text holds wakes.
+  const table = rowLines(
+    [
+      {
+        entry: readRegistry(registry)[0]!,
+        groups: ['billing-api', 'personal'],
+        presence: { id: originalOwner.id, pid: process.pid, pane: 'w2:p9', socket: SOCKET, state: 'idle', at: new Date().toISOString() },
+        hasDraft: true,
+        waiting: 0,
+        words: { text: 'Ready for v2.', recap: null },
+      },
+    ],
+    originalOwner.id,
+    false,
+  ).join('\n');
+  expect(table).toContain('TITLE');
+  expect(table).toContain('Invoice webhook migration');
+  expect(table).toContain('idle (draft)');
+
+  handle!();
+  stopServer?.();
+});
+
+test('zero-token shared status and lease board coordinates exclusive resource turns without LLM broadcasts', async () => {
+  const path = boardPath(join(root, 'state'));
+  const inbox = join(root, 'state', 'inbox');
+  const aliceId = `${NAME}_alice1`;
+  const bobId = `${NAME}_bob001`;
+  writePresence({ id: aliceId, pid: process.pid, pane: 'w1:p1', socket: SOCKET, state: 'working', at: new Date().toISOString() }, inbox);
+  writePresence({ id: bobId, pid: process.pid, pane: 'w1:p2', socket: SOCKET, state: 'working', at: new Date().toISOString() }, inbox);
+  const alice = { kind: 'agent' as const, from: 'checkout-web', fromId: aliceId, fromGroup: null };
+  const bob = { kind: 'agent' as const, from: 'billing-api', fromId: bobId, fromGroup: null };
+
+  const first = await acquireLease('vpn-route', 'staging check', alice, 60_000, path, new Date(), inbox);
+  expect(first.acquired).toBe(true);
+
+  // Another live agent is refused while Alice holds the lease; Alice herself can renew it.
+  const contested = await acquireLease('vpn-route', 'prod check', bob, 60_000, path, new Date(), inbox);
+  expect(contested).toMatchObject({ acquired: false, heldBy: { by: 'checkout-web', text: 'staging check' } });
+  expect((await setBoardStatus('vpn-route', 'override', bob, 60_000, path, new Date(), inbox)).ok).toBe(false);
+  expect((await acquireLease('vpn-route', 'staging extended', alice, 60_000, path, new Date(), inbox)).acquired).toBe(true);
+
+  // Releasing frees the resource immediately for Bob; CLI commands `status` and `lease` work end-to-end.
+  expect((await clearBoardStatus('vpn-route', bob, false, path, new Date(), inbox)).removed).toBe(false);
+  expect((await clearBoardStatus('vpn-route', alice, false, path, new Date(), inbox)).removed).toBe(true);
+  expect((await acquireLease('vpn-route', 'prod check', bob, 60_000, path, new Date(), inbox)).acquired).toBe(true);
+  expect(readBoard(path, Date.now(), inbox)).toHaveLength(1);
+
+  expect(await statusCommand.run(['gpu', 'training run active', '--ttl', '10m', '--json'])).toBe(0);
+  expect(await leaseCommand.run(['dev-port', 'serving preview', '--ttl', '30s', '--json'])).toBe(0);
+  expect(await leaseCommand.run(['dev-port', '--release', '--json'])).toBe(0);
 });
